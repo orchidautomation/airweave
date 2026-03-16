@@ -3306,6 +3306,18 @@
             ],
             "title": "Redirect Url"
           },
+          "claim_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Token",
+            "description": "One-time token to verify OAuth flow ownership. Only returned when creating an OAuth browser connection."
+          },
           "provider_readable_id": {
             "anyOf": [
               {
@@ -9049,6 +9061,21 @@
             }
           ]
         }
+      },
+      "VerifyOAuthRequest": {
+        "properties": {
+          "claim_token": {
+            "type": "string",
+            "title": "Claim Token",
+            "description": "Claim token from create response"
+          }
+        },
+        "type": "object",
+        "required": [
+          "claim_token"
+        ],
+        "title": "VerifyOAuthRequest",
+        "description": "Request body for verifying OAuth flow ownership."
       },
       "WebhookMessage": {
         "properties": {
