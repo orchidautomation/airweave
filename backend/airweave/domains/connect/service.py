@@ -12,11 +12,13 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from airweave import schemas
+from airweave.analytics.service import analytics
 from airweave.api.context import ConnectContext
 from airweave.core.context import BaseContext
 from airweave.domains.collections.protocols import CollectionRepositoryProtocol
 from airweave.domains.connect.protocols import ConnectServiceProtocol
 from airweave.domains.connect.types import MODES_CREATE, MODES_DELETE, MODES_VIEW
+from airweave.domains.oauth.protocols import OAuthCallbackServiceProtocol
 from airweave.domains.organizations.protocols import OrganizationRepositoryProtocol
 from airweave.domains.source_connections.protocols import SourceConnectionServiceProtocol
 from airweave.domains.sources.protocols import SourceServiceProtocol
@@ -43,12 +45,14 @@ class ConnectService(ConnectServiceProtocol):
         org_repo: OrganizationRepositoryProtocol,
         collection_repo: CollectionRepositoryProtocol,
         sync_job_repo: SyncJobRepositoryProtocol,
+        oauth_callback_service: OAuthCallbackServiceProtocol,
     ) -> None:
         self._sc_service = source_connection_service
         self._source_service = source_service
         self._org_repo = org_repo
         self._collection_repo = collection_repo
         self._sync_job_repo = sync_job_repo
+        self._oauth_callback_service = oauth_callback_service
 
     # ------------------------------------------------------------------
     # Guards (private — all access checks live on the service)
@@ -177,7 +181,18 @@ class ConnectService(ConnectServiceProtocol):
 
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
 
-        # TODO: track connect_session_created via event bus
+        analytics.track_event(
+            "connect_session_created",
+            {
+                "session_id": str(session_id),
+                "collection_id": session_in.readable_collection_id,
+                "mode": session_in.mode.value,
+                "end_user_id": session_in.end_user_id,
+                "allowed_integrations": session_in.allowed_integrations,
+                "organization_id": str(ctx.organization.id),
+            },
+            ctx=ctx,
+        )
 
         ctx.logger.info(
             f"Created connect session {session_id} for collection "
@@ -273,7 +288,17 @@ class ConnectService(ConnectServiceProtocol):
             f"Deleting source connection {connection_id} via connect session {session.session_id}"
         )
 
-        # TODO: track connect_source_connection_deleted via event bus
+        analytics.track_event(
+            "connect_connection_deleted",
+            {
+                "session_id": str(session.session_id),
+                "collection_id": session.collection_id,
+                "connection_id": str(connection_id),
+                "end_user_id": session.end_user_id,
+                "organization_id": str(session.organization_id),
+            },
+            ctx=ctx,
+        )
 
         return await self._sc_service.delete(db, connection_id, ctx)  # type: ignore[arg-type,return-value]
 
@@ -310,9 +335,37 @@ class ConnectService(ConnectServiceProtocol):
 
         result = await self._sc_service.create(db, source_connection_in, ctx)  # type: ignore[arg-type]
 
-        # TODO: track connect_source_connection_created via event bus
+        analytics.track_event(
+            "connect_connection_created",
+            {
+                "session_id": str(session.session_id),
+                "collection_id": session.collection_id,
+                "source_short_name": source_connection_in.short_name,
+                "end_user_id": session.end_user_id,
+                "organization_id": str(session.organization_id),
+            },
+            ctx=ctx,
+        )
 
         return result  # type: ignore[return-value]
+
+    async def verify_oauth(
+        self,
+        db: AsyncSession,
+        connection_id: UUID,
+        claim_token: str,
+        session: ConnectSessionContext,
+    ) -> schemas.SourceConnection:
+        """Verify OAuth flow ownership via Connect session."""
+        self._check_mode(session, MODES_CREATE, "verifying OAuth flow")
+        ctx = await self._build_context(db, session)
+
+        return await self._oauth_callback_service.verify_oauth_flow(
+            db,
+            source_connection_id=connection_id,
+            claim_token=claim_token,
+            ctx=ctx,
+        )
 
     # ------------------------------------------------------------------
     # Sync jobs
