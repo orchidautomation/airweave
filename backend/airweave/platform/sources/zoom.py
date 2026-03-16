@@ -65,35 +65,48 @@ class ZoomSource(BaseSource):
 
     ZOOM_BASE_URL = "https://api.zoom.us/v2"
     access_token: str = ""
+    # Runtime flag: if False, we will skip all participant fetches for the rest of this run.
+    _participants_available: bool = True
 
     @classmethod
     async def create(
-        cls, credentials: Optional[Any] = None, config: Optional[Dict[str, Any]] = None
+        cls,
+        credentials: Optional[Any] = None,
+        config: Optional[Dict[str, Any]] = None,
+        access_token: Optional[str] = None,
     ) -> "ZoomSource":
         """Create a new Zoom source instance.
 
-        For OAuth-based Zoom sources, `credentials` is expected to be an access
-        token string or an auth config object exposing an `access_token`
-        attribute. The config dict is currently unused but accepted for
-        compatibility with BaseSource.create.
+        Args:
+            credentials: Either a raw access token string or an object with an
+                ``access_token`` attribute. Kept for compatibility with older
+                call sites and BaseSource.create.
+            config: Optional configuration dictionary (currently unused).
+            access_token: Explicit access token keyword argument used by newer
+                call sites (e.g. OAuth callback flow). If provided, this takes
+                precedence over ``credentials``.
         """
         instance = cls()
-        access_token: Optional[str] = None
-        if isinstance(credentials, str):
-            access_token = credentials
-        elif hasattr(credentials, "access_token"):
-            access_token = credentials.access_token
+        token: Optional[str] = access_token
 
-        if not access_token:
-            raise ValueError("ZoomSource.create requires an access token in credentials")
+        # Backwards-compatible handling of legacy credentials parameter
+        if token is None:
+            if isinstance(credentials, str):
+                token = credentials
+            elif hasattr(credentials, "access_token"):
+                token = getattr(credentials, "access_token", None)
 
-        instance.access_token = access_token
+        if not token:
+            raise ValueError("ZoomSource.create requires an access token")
+
+        instance.access_token = token
         return instance
 
     def _get_last_synced_at(self) -> Optional[datetime]:
         """Return the last synced-at timestamp from the cursor, if available."""
         cursor_data = self.cursor.data if getattr(self, "cursor", None) else {}
         raw = cursor_data.get("last_synced_at") or ""
+
         if not raw:
             return None
         try:
@@ -235,8 +248,6 @@ class ZoomSource(BaseSource):
                     meeting_id = str(meeting_data.get("id"))
                     topic = meeting_data.get("topic", f"Meeting {meeting_id}")
 
-                    self.logger.debug(f"Processing meeting #{meeting_count}: {topic}")
-
                     yield ZoomMeetingEntity(
                         breadcrumbs=[],
                         name=topic,
@@ -343,6 +354,47 @@ class ZoomSource(BaseSource):
             self.logger.error(f"Error generating past meeting entities: {str(e)}")
             raise
 
+    def _handle_participant_http_error(
+        self,
+        e: httpx.HTTPStatusError,
+        meeting_id: str,
+        meeting_topic: str,
+    ) -> None:
+        """Handle HTTP errors from past_meetings participants endpoint.
+
+        Sets _participants_available to False when Zoom returns the Paid/ZMP-only message
+        so the rest of the run skips participant fetches.
+        """
+        status = e.response.status_code
+        if status == 404:
+            self.logger.debug(f"No participant data available for meeting {meeting_id}")
+            return
+        if 400 <= status < 500:
+            try:
+                body = e.response.json()
+                code = body.get("code")
+                message = body.get("message") or ""
+            except Exception:
+                code = None
+                message = e.response.text or ""
+            if code == 200 and "Only available for Paid or ZMP account" in message:
+                self._participants_available = False
+                self.logger.info(
+                    "Zoom past_meetings participants endpoint unavailable for this account "
+                    "(code=%s, status=%s). Skipping all participant syncs for this run.",
+                    code,
+                    status,
+                )
+            else:
+                self.logger.info(
+                    "Skipping participant fetch for meeting %s due to Zoom API %s: %s",
+                    meeting_id,
+                    status,
+                    message,
+                )
+            return
+        self.logger.error(f"Error fetching participants for {meeting_topic}: {str(e)}")
+
     async def _generate_participant_entities(
         self,
         client: httpx.AsyncClient,
@@ -365,7 +417,6 @@ class ZoomSource(BaseSource):
         """
         self.logger.info(f"Fetching participants for meeting: {meeting_topic}")
 
-        # Use meeting UUID for past meeting participants (double URL encode if needed)
         uuid_encoded = meeting_uuid.replace("/", "%2F").replace("+", "%2B")
         url = f"{self.ZOOM_BASE_URL}/past_meetings/{uuid_encoded}/participants"
         params = {"page_size": 100}
@@ -387,10 +438,7 @@ class ZoomSource(BaseSource):
                     participant_count += 1
                     user_id = participant_data.get("user_id", participant_data.get("id", ""))
                     name = participant_data.get("name", "Unknown Participant")
-
-                    # Create unique participant ID
                     participant_id = f"{meeting_id}_{user_id}"
-
                     self.logger.debug(f"Processing participant #{participant_count}: {name}")
 
                     yield ZoomMeetingParticipantEntity(
@@ -410,7 +458,6 @@ class ZoomSource(BaseSource):
                         status=participant_data.get("status"),
                     )
 
-                # Handle pagination
                 next_page_token = data.get("next_page_token")
                 if not next_page_token:
                     break
@@ -420,11 +467,7 @@ class ZoomSource(BaseSource):
             )
 
         except httpx.HTTPStatusError as e:
-            # 404 means no participant data available for this meeting
-            if e.response.status_code == 404:
-                self.logger.debug(f"No participant data available for meeting {meeting_id}")
-            else:
-                self.logger.error(f"Error fetching participants for {meeting_topic}: {str(e)}")
+            self._handle_participant_http_error(e, meeting_id, meeting_topic)
         except Exception as e:
             self.logger.error(
                 f"Error generating participant entities for {meeting_topic}: {str(e)}"
@@ -590,6 +633,12 @@ class ZoomSource(BaseSource):
             yield meeting_entity
             past_meetings.append(meeting_entity)
 
+        # If we determined earlier in this run that participant data is not available
+        # for this account (e.g., plan does not support past_meetings participants),
+        # skip participant fetches entirely.
+        if not getattr(self, "_participants_available", True):
+            return
+
         for meeting in past_meetings:
             if not meeting.uuid:
                 continue
@@ -606,6 +655,10 @@ class ZoomSource(BaseSource):
                 meeting_breadcrumb,
             ):
                 yield participant_entity
+            # If we discovered during this meeting that the endpoint is unavailable
+            # for this account, stop attempting participant fetches for subsequent meetings.
+            if not getattr(self, "_participants_available", True):
+                return
 
     async def _yield_recording_entities_incremental(
         self,
@@ -643,6 +696,28 @@ class ZoomSource(BaseSource):
             if max_seen_timestamp.tzinfo
             else max_seen_timestamp.replace(tzinfo=timezone.utc)
         )
+        # #region agent log
+        try:
+            import json
+            import time as _t
+
+            _log = {
+                "id": "zoom_dbg_cursor_write",
+                "timestamp": _t.time_ns() // 1_000_000,
+                "location": "backend/airweave/platform/sources/zoom.py:_persist_cursor_on_success",
+                "message": "Cursor write",
+                "data": {
+                    "entity_count": entity_count,
+                    "ts_iso": ts.isoformat(),
+                },
+                "runId": "pre-fix",
+                "hypothesisId": "H4",
+            }
+            with open("/home/viralpraxis/Documents/github/airweave/.cursor/debug.log", "a") as _f:
+                _f.write(json.dumps(_log) + "\n")
+        except Exception:
+            pass
+        # #endregion
         self.cursor.update(last_synced_at=ts.isoformat())
 
     async def _stream_all_entities_incremental(

@@ -96,9 +96,10 @@ class ZoomBongo(BaseBongo):
                         datetime.utcnow() + timedelta(days=7, hours=idx)
                     ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-                    resp = await client.post(
+                    resp = await self._request_with_retries(
+                        client,
+                        "post",
                         f"{self.ZOOM_BASE_URL}/users/{self._user_id}/meetings",
-                        headers=self._headers(),
                         json={
                             "topic": meeting_data["topic"],
                             "type": 2,  # Scheduled meeting
@@ -114,7 +115,6 @@ class ZoomBongo(BaseBongo):
                             },
                         },
                     )
-                    resp.raise_for_status()
                     meeting = resp.json()
 
                     meeting_descriptor = {
@@ -134,12 +134,12 @@ class ZoomBongo(BaseBongo):
             for result in meeting_results:
                 if isinstance(result, Exception):
                     self.logger.error(f"Failed to create meeting: {result}")
-                elif result:
+                    # Hard-fail the test on creation errors so we do not silently continue
+                    raise result
+                if result:
                     self._meetings.append(result)
                     all_entities.append(result)
-                    self.logger.info(
-                        f"✅ Created meeting with token {result['token']}"
-                    )
+                    self.logger.info(f"✅ Created meeting with token {result['token']}")
 
         self.logger.info(f"✅ Created {len(self._meetings)} meetings")
         self.created_entities = all_entities
@@ -163,34 +163,30 @@ class ZoomBongo(BaseBongo):
         async with httpx.AsyncClient() as client:
             # Update first 2 meetings
             for i, meeting in enumerate(self._meetings[:2]):
-                try:
-                    # Generate new content with same token
-                    meeting_data = await generate_zoom_meeting(
-                        self.openai_model, meeting["token"]
-                    )
+                # Generate new content with same token
+                meeting_data = await generate_zoom_meeting(
+                    self.openai_model, meeting["token"]
+                )
 
-                    await self._rate_limit()
+                await self._rate_limit()
 
-                    resp = await client.patch(
-                        f"{self.ZOOM_BASE_URL}/meetings/{meeting['id']}",
-                        headers=self._headers(),
-                        json={
-                            "topic": meeting_data["topic"],
-                            "agenda": f"[UPDATED] {meeting_data['agenda']}",
-                        },
-                    )
-                    resp.raise_for_status()
+                resp = await self._request_with_retries(
+                    client,
+                    "patch",
+                    f"{self.ZOOM_BASE_URL}/meetings/{meeting['id']}",
+                    json={
+                        "topic": meeting_data["topic"],
+                        "agenda": f"[UPDATED] {meeting_data['agenda']}",
+                    },
+                )
 
-                    # Update local reference
-                    meeting["topic"] = meeting_data["topic"]
-                    updated_entities.append(meeting)
+                # Update local reference on success
+                meeting["topic"] = meeting_data["topic"]
+                updated_entities.append(meeting)
 
-                    self.logger.info(
-                        f"✅ Updated meeting {i + 1} with token {meeting['token']}"
-                    )
-
-                except Exception as e:
-                    self.logger.error(f"Failed to update meeting {meeting['id']}: {e}")
+                self.logger.info(
+                    f"✅ Updated meeting {i + 1} with token {meeting['token']}"
+                )
 
         return updated_entities
 
@@ -205,21 +201,15 @@ class ZoomBongo(BaseBongo):
 
         async with httpx.AsyncClient() as client:
             for meeting in self._meetings:
-                try:
-                    await self._rate_limit()
-                    resp = await client.delete(
-                        f"{self.ZOOM_BASE_URL}/meetings/{meeting['id']}",
-                        headers=self._headers(),
-                    )
-                    if resp.status_code in (200, 204):
-                        deleted_ids.append(meeting["id"])
-                        self.logger.info(f"Deleted meeting: {meeting['id']}")
-                    else:
-                        self.logger.warning(
-                            f"Could not delete meeting {meeting['id']}: {resp.status_code}"
-                        )
-                except Exception as e:
-                    self.logger.warning(f"Error deleting meeting {meeting['id']}: {e}")
+                await self._rate_limit()
+                resp = await self._request_with_retries(
+                    client,
+                    "delete",
+                    f"{self.ZOOM_BASE_URL}/meetings/{meeting['id']}",
+                )
+                if resp.status_code in (200, 204):
+                    deleted_ids.append(meeting["id"])
+                    self.logger.info(f"Deleted meeting: {meeting['id']}")
 
         self._meetings = []
         return deleted_ids
@@ -258,38 +248,18 @@ class ZoomBongo(BaseBongo):
                         {k: v for k, v in entity.items() if k in ("id", "path", "type")},
                     )
                     continue
-                try:
-                    await self._rate_limit()
+                await self._rate_limit()
 
-                    resp = await client.delete(
-                        f"{self.ZOOM_BASE_URL}/meetings/{entity_id}",
-                        headers=self._headers(),
-                    )
+                resp = await self._request_with_retries(
+                    client,
+                    "delete",
+                    f"{self.ZOOM_BASE_URL}/meetings/{entity_id}",
+                )
 
-                    if resp.status_code in (200, 204):
-                        deleted_ids.append(entity_id)
-                        # Remove from internal tracking
-                        self._meetings = [
-                            m for m in self._meetings if m["id"] != entity_id
-                        ]
-                    else:
-                        try:
-                            body = resp.text
-                            if len(body) > 200:
-                                body = body[:200] + "..."
-                        except Exception:
-                            body = ""
-                        self.logger.warning(
-                            "Zoom DELETE meeting %s failed: %s %s",
-                            entity_id,
-                            resp.status_code,
-                            body or resp.reason_phrase,
-                        )
-
-                except Exception as e:
-                    self.logger.warning(
-                        f"Error deleting meeting {entity_id}: {e}"
-                    )
+                if resp.status_code in (200, 204):
+                    deleted_ids.append(entity_id)
+                    # Remove from internal tracking
+                    self._meetings = [m for m in self._meetings if m["id"] != entity_id]
 
         return deleted_ids
 
@@ -317,9 +287,10 @@ class ZoomBongo(BaseBongo):
                 for meeting in self._meetings:
                     try:
                         await self._rate_limit()
-                        resp = await client.delete(
+                        resp = await self._request_with_retries(
+                            client,
+                            "delete",
                             f"{self.ZOOM_BASE_URL}/meetings/{meeting['id']}",
-                            headers=self._headers(),
                         )
                         if resp.status_code in (200, 204):
                             cleanup_stats["meetings_deleted"] += 1
@@ -332,9 +303,10 @@ class ZoomBongo(BaseBongo):
                 for meeting in orphaned_meetings:
                     try:
                         await self._rate_limit()
-                        resp = await client.delete(
+                        resp = await self._request_with_retries(
+                            client,
+                            "delete",
                             f"{self.ZOOM_BASE_URL}/meetings/{meeting['id']}",
-                            headers=self._headers(),
                         )
                         if resp.status_code in (200, 204):
                             cleanup_stats["meetings_deleted"] += 1
@@ -396,6 +368,61 @@ class ZoomBongo(BaseBongo):
             self.logger.warning(f"Error finding test meetings: {e}")
 
         return test_meetings
+
+    async def _request_with_retries(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        max_retries: int = 3,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Perform an HTTP request with 429 retry handling and hard-fail on 4xx/5xx errors.
+
+        - 2xx responses are returned immediately.
+        - 429 responses are retried up to ``max_retries`` times, honoring ``Retry-After`` when present.
+        - Any other 4xx/5xx response raises a RuntimeError so tests fail loudly rather than
+          silently continuing.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            resp = await client.request(method.upper(), url, headers=self._headers(), **kwargs)
+
+            status = resp.status_code
+            # Success
+            if 200 <= status < 300:
+                return resp
+
+            # Rate limit: retry with backoff
+            if status == 429 and attempt <= max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after is not None else 60.0
+                except ValueError:
+                    delay = 60.0
+                self.logger.warning(
+                    "Zoom API rate limit (429) for %s %s, retrying in %ss (attempt %s/%s)",
+                    method.upper(),
+                    url,
+                    delay,
+                    attempt,
+                    max_retries,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            # Any other 4xx/5xx is a hard failure
+            try:
+                body = resp.text
+                if len(body) > 500:
+                    body = body[:500] + "..."
+            except Exception:
+                body = ""
+
+            raise RuntimeError(
+                f"Zoom API request failed: {method.upper()} {url} -> {status} {body or resp.reason_phrase}"
+            )
 
     def _headers(self) -> Dict[str, str]:
         """Return auth headers for API requests."""
